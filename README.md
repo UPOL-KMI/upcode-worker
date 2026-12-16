@@ -23,6 +23,11 @@
 > different command line, so this daemon is the other half of that work
 > (see [`upcode-isolate`](https://github.com/upol-kmi/upcode-isolate)).
 >
+> **Since upstream 2.0 that work is upstream's too.** ReCodEx/worker 2.0 dropped `--cg-timing`
+> itself, the one change this branch used to carry, so `upcode` is upstream plus this notice. 2.0
+> also makes `recodex-guardian` the sandbox a job gets when neither it nor the worker's
+> configuration names one; the deployment's worker configuration says `sandbox: "isolate"`.
+>
 > **Language toolchains are not here.** Which compilers and runtimes a worker can actually use is
 > decided by the *image* it is built into, in `services/worker/` of the deployment repository, plus
 > the matching runtime-environment packages imported into core-api. Adding C# means changing those,
