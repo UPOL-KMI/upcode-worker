@@ -15,25 +15,9 @@
 #include <map>
 #include <filesystem>
 #include "helpers/filesystem.h"
+#include "helpers/logger.h"
 
 namespace fs = std::filesystem;
-
-namespace
-{
-	void move_or_throw(std::shared_ptr<spdlog::logger> logger, const std::string &from, const std::string &to)
-	{
-		try {
-			helpers::copy_directory(from, to, true); // true = skip symlinks for security reasons
-		} catch (fs::filesystem_error &e) {
-			log_and_throw(logger, "Failed moving ", from, " to ", to, ", error: ", e.what());
-		}
-
-		try {
-			fs::remove_all(from);
-		} catch (fs::filesystem_error &) {
-		}
-	}
-} // namespace
 
 isolate_sandbox::isolate_sandbox(std::shared_ptr<sandbox_config> sandbox_config,
 	sandbox_limits limits,
@@ -41,97 +25,41 @@ isolate_sandbox::isolate_sandbox(std::shared_ptr<sandbox_config> sandbox_config,
 	const std::string &temp_dir,
 	const std::string &data_dir,
 	std::shared_ptr<spdlog::logger> logger)
-	: sandbox_config_(sandbox_config), limits_(limits), logger_(logger), id_(id), isolate_binary_("isolate"),
-	  data_dir_(data_dir)
+	: sandbox_base(sandbox_config, limits, id, temp_dir, data_dir, "isolate", logger)
 {
-	if (logger_ == nullptr) { logger_ = helpers::create_null_logger(); }
+}
 
-	if (sandbox_config_ == nullptr) { log_and_throw(logger_, "No sandbox configuration provided."); }
-
-	if (data_dir_ == "") { logger_->info("Empty data directory for moving to sandbox."); }
-
-	// Set backup limit (for killing isolate if it hasn't finished yet)
-	max_timeout_ = limits_.wall_time > limits_.cpu_time ? limits_.wall_time : limits_.cpu_time;
-	max_timeout_ += 300; // plus 5 minutes (for short tasks)
-	max_timeout_ *= 1.2; // 20% time more than necessary (better have some spare time)
-
-	temp_dir_ = (fs::path(temp_dir) / std::to_string(id_)).string();
-	try {
-		fs::create_directories(temp_dir_);
-	} catch (fs::filesystem_error &e) {
-		log_and_throw(logger_, "Failed to create directory for isolate meta file. Error: ", e.what());
-	}
-
+void isolate_sandbox::sandbox_init()
+{
 	meta_file_ = (fs::path(temp_dir_) / "meta.log").string();
 
-	try {
-		isolate_init();
-	} catch (...) {
-		fs::remove_all(temp_dir_);
-		throw;
-	}
-}
-
-isolate_sandbox::~isolate_sandbox()
-{
-	try {
-		isolate_cleanup();
-		fs::remove_all(temp_dir_);
-	} catch (...) {
-		// We don't care if this failed. We can't fix it either. Just don't throw an exception in destructor.
-	}
-}
-
-sandbox_results isolate_sandbox::run(const std::string &binary, const std::vector<std::string> &arguments)
-{
-	// move data to isolate directory
-	if (data_dir_ != "") { move_or_throw(logger_, data_dir_, sandboxed_dir_); }
-
-	try {
-		// run isolate
-		isolate_run(binary, arguments);
-
-		// move data from isolate directory back to data directory
-		if (data_dir_ != "") { move_or_throw(logger_, sandboxed_dir_, data_dir_); }
-	} catch (const std::exception &) {
-		// on errors also move data from isolate directory back to data directory
-		if (data_dir_ != "") { move_or_throw(logger_, sandboxed_dir_, data_dir_); }
-
-		// rethrow the original exception when data are saved
-		throw;
-	}
-
-	return process_meta_file();
-}
-
-void isolate_sandbox::isolate_init()
-{
-	int fd[2];
+	sandbox_log_pipe stdout_pipe(logger_), stderr_pipe(logger_);
 	pid_t childpid;
 
 	logger_->debug("Initializing isolate...");
-
-	// Create unnamed pipe
-	if (pipe(fd) == -1) { log_and_throw(logger_, "Cannot create pipe: ", strerror(errno)); }
 
 	childpid = fork();
 
 	switch (childpid) {
 	case -1: log_and_throw(logger_, "Fork failed: ", strerror(errno)); break;
-	case 0: isolate_init_child(fd[0], fd[1]); break;
+	case 0:
+		stdout_pipe.child_dup_to_fd(1);
+		stderr_pipe.child_dup_to_fd(2);
+		isolate_init_child();
+		break;
 	default:
 		//---Parent---
-		// Close up input side of pipe
-		close(fd[1]);
+		auto stdout_stream = stdout_pipe.parent_read_stream();
+		auto stderr_stream = stderr_pipe.parent_read_stream();
 
-		char buf[256];
-		int ret;
-		while ((ret = read(fd[0], (void *) buf, 256)) > 0) {
-			if (buf[ret - 1] == '\n') { buf[ret - 1] = '\0'; }
-			sandboxed_dir_ += std::string(buf);
+		// To prevent deadlocks, read from stderr first, since stdout is guaranteed to fit in PIPE_BUF.
+		std::string line;
+		while (std::getline(stderr_stream, line)) { logger_->warn("Isolate stderr: {}", line); }
+
+		if (!std::getline(stdout_stream, sandboxed_dir_)) {
+			log_and_throw(logger_, "Error reading sandbox path from pipe.");
 		}
 		sandboxed_dir_ += "/box";
-		if (ret == -1) { log_and_throw(logger_, "Read from pipe error."); }
 
 		int status;
 		waitpid(childpid, &status, 0);
@@ -139,30 +67,17 @@ void isolate_sandbox::isolate_init()
 			log_and_throw(logger_, "Isolate init error. Return value: ", WEXITSTATUS(status));
 		}
 		logger_->debug("Isolate initialized in {}", sandboxed_dir_);
-		close(fd[0]);
 		break;
 	}
 }
 
-void isolate_sandbox::isolate_init_child(int fd_0, int fd_1)
+void isolate_sandbox::isolate_init_child()
 {
-	// Close up output side of pipe
-	close(fd_0);
-
-	// Close stdout, duplicate the input side of pipe to stdout
-	dup2(fd_1, 1);
-
-	// Redirect stderr to /dev/null file
-	int devnull;
-	devnull = open("/dev/null", O_WRONLY);
-	if (devnull == -1) { log_and_throw(logger_, "Cannot open /dev/null file for writing."); }
-	dup2(devnull, 2);
-
 	std::string box_id_arg("--box-id=" + std::to_string(id_));
 
 	// Exec isolate init command
-	std::vector<const char *> args {
-		isolate_binary_.c_str(),
+	std::vector<const char *> args{
+		sandbox_binary_.c_str(),
 		"--cg",
 		box_id_arg.c_str(),
 	};
@@ -179,14 +94,15 @@ void isolate_sandbox::isolate_init_child(int fd_0, int fd_1)
 	args.push_back(nullptr);
 
 	// const_cast is ugly, but this is working with C code - execv does not modify its arguments
-	execvp(isolate_binary_.c_str(), const_cast<char **>(&args[0]));
+	execvp(sandbox_binary_.c_str(), const_cast<char **>(&args[0]));
 
 	// never reached unless exec explodes in our face
 	log_and_throw(logger_, "Exec returned to child: ", strerror(errno));
 }
 
-void isolate_sandbox::isolate_cleanup()
+void isolate_sandbox::sandbox_cleanup()
 {
+	sandbox_log_pipe stderr_pipe(logger_);
 	pid_t childpid;
 
 	logger_->debug("Cleaning up isolate...");
@@ -197,21 +113,18 @@ void isolate_sandbox::isolate_cleanup()
 	case -1: log_and_throw(logger_, "Fork failed: ", strerror(errno)); break;
 	case 0:
 		//---Child---
-		// Redirect stderr to /dev/null file
-		int devnull;
-		devnull = open("/dev/null", O_WRONLY);
-		if (devnull == -1) { log_and_throw(logger_, "Cannot open /dev/null file for writing."); }
-		dup2(devnull, 2);
+		stderr_pipe.child_dup_to_fd(2);
 
 		// Exec isolate cleanup command
 		const char *args[5];
-		args[0] = isolate_binary_.c_str();
+		args[0] = sandbox_binary_.c_str();
 		args[1] = "--cg";
 		args[2] = strdup(("--box-id=" + std::to_string(id_)).c_str());
 		args[3] = "--cleanup";
 		args[4] = NULL;
+
 		// const_cast is ugly, but this is working with C code - execv does not modify its arguments
-		execvp(isolate_binary_.c_str(), const_cast<char **>(args));
+		execvp(sandbox_binary_.c_str(), const_cast<char **>(args));
 
 		// Never reached
 		free(const_cast<char *>(args[2]));
@@ -220,6 +133,10 @@ void isolate_sandbox::isolate_cleanup()
 		break;
 	default:
 		//---Parent---
+		auto stderr_stream = stderr_pipe.parent_read_stream();
+		std::string line;
+		while (std::getline(stderr_stream, line)) { logger_->warn("Isolate: {}", line); }
+
 		int status;
 		waitpid(childpid, &status, 0);
 		if (WEXITSTATUS(status) != 0) {
@@ -230,7 +147,7 @@ void isolate_sandbox::isolate_cleanup()
 	}
 }
 
-void isolate_sandbox::isolate_run(const std::string &binary, const std::vector<std::string> &arguments)
+void isolate_sandbox::sandbox_run(const std::string &binary, const std::vector<std::string> &arguments)
 {
 	pid_t childpid;
 
@@ -254,10 +171,10 @@ void isolate_sandbox::isolate_run(const std::string &binary, const std::vector<s
 		dup2(devnull, 2);
 
 		auto args = isolate_run_args(binary, arguments);
-		execvp(isolate_binary_.c_str(), args);
+		execvp(sandbox_binary_.c_str(), args);
 
 		// Never reached
-		for(char **arg = args; *arg; arg++) { free(*arg); }
+		for (char **arg = args; *arg; arg++) { free(*arg); }
 		delete[] args;
 
 		log_and_throw(logger_, "Exec returned to child: ", strerror(errno));
@@ -296,7 +213,7 @@ void isolate_sandbox::isolate_run(const std::string &binary, const std::vector<s
 			waitpid(childpid, &status, 0);
 			// Kill control process. If it already exits, nothing will be done
 			kill(controlpid, SIGKILL);
-			// Remove zombie from controll process.
+			// Remove zombie from control process.
 			waitpid(controlpid, NULL, 0);
 
 			// isolate was killed
@@ -316,12 +233,16 @@ void isolate_sandbox::isolate_run(const std::string &binary, const std::vector<s
 
 char **isolate_sandbox::isolate_run_args(const std::string &binary, const std::vector<std::string> &arguments)
 {
+	if (!sandbox_config_->cpus.empty() || !sandbox_config_->numa_nodes.empty()) {
+		logger_->debug("The worker has sandbox-cpuset parameters configured, but these are ignored by isolate. Isolate "
+					   "uses its own config for that.");
+	}
+
 	std::vector<std::string> vargs;
 
-	vargs.push_back(isolate_binary_); // First argument must be binary name
+	vargs.push_back(sandbox_binary_); // First argument must be binary name
 	vargs.push_back("--cg");
-	// No --cg-timing: Isolate 2.0 removed the switch because in control-group mode that timing is
-	// now always used. Passing it makes isolate exit with a usage error before running anything.
+	// vargs.push_back("--cg-timing");  // MJ recommended removing this one for isolate v2
 	vargs.push_back("--box-id=" + std::to_string(id_));
 
 	vargs.push_back("--cg-mem=" + std::to_string(limits_.memory_usage + limits_.extra_memory));
@@ -381,7 +302,7 @@ char **isolate_sandbox::isolate_run_args(const std::string &binary, const std::v
 	return c_args;
 }
 
-sandbox_results isolate_sandbox::process_meta_file()
+sandbox_results isolate_sandbox::extract_results()
 {
 	sandbox_results results;
 
